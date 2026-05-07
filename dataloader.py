@@ -1,3 +1,5 @@
+# dataloader.py
+import io
 import os
 import math
 import hashlib
@@ -43,15 +45,15 @@ class EMGTemporalDataset(Dataset):
             for date, frac in (target_date_sampling_fraction or {}).items()
         }
         self.normalize_inputs = normalize_inputs
-
+        
         random.seed(seed)
         np.random.seed(seed)
-
+        
         self._validate_inputs()
-
+        
         self.samples = []
         self._load_data()
-
+        
         self.total_source_samples = sum(1 for s in self.samples if s['domain_type'] == 'source')
         self.total_target_samples = sum(1 for s in self.samples if s['domain_type'] == 'target')
         self.source_ratio = self.total_source_samples / (self.total_source_samples + self.total_target_samples) if (self.total_source_samples + self.total_target_samples) > 0 else 0.5
@@ -77,19 +79,19 @@ class EMGTemporalDataset(Dataset):
 
     def _validate_inputs(self):
         all_subjects = self._get_all_subjects()
-
+        
         invalid_source = [s for s in self.source_subjects if s not in all_subjects]
         invalid_target = [s for s in self.target_subjects if s not in all_subjects]
-
+        
         if invalid_source:
             raise ValueError(f"Source subjects not found: {invalid_source}")
         if invalid_target:
             raise ValueError(f"Target subjects not found: {invalid_target}")
-
+        
         common_subjects = set(self.source_subjects) & set(self.target_subjects)
         if common_subjects:
             print(f"Warning: Common subjects in both source and target: {common_subjects}")
-
+        
         if self.subject_date_mapping is not None:
             for subject in self.subject_date_mapping:
                 if subject not in all_subjects:
@@ -136,12 +138,12 @@ class EMGTemporalDataset(Dataset):
     
     def _load_data(self):
         all_subjects = list(set(self.source_subjects + self.target_subjects))
-
+        
         for subject in all_subjects:
             subject_path = Path(self.root_dir) / subject
             if not subject_path.exists():
                 continue
-
+            
             if self.subject_date_mapping is not None:
                 self._load_general_mode_data(subject, subject_path)
             elif self.source_days is not None and self.target_days is not None:
@@ -152,17 +154,17 @@ class EMGTemporalDataset(Dataset):
     def _load_general_mode_data(self, subject: str, subject_path):
         if subject not in self.subject_date_mapping:
             return
-
+        
         subject_mapping = self.subject_date_mapping[subject]
         source_dates = subject_mapping.get('source', [])
         target_dates = subject_mapping.get('target', [])
-
+        
         for date_dir in sorted(subject_path.iterdir()):
             if not date_dir.is_dir():
                 continue
             if date_dir.name in source_dates:
                 self._process_date_dir(subject, date_dir, 'source')
-
+        
         for date_dir in sorted(subject_path.iterdir()):
             if not date_dir.is_dir():
                 continue
@@ -175,7 +177,7 @@ class EMGTemporalDataset(Dataset):
                 continue
             if date_dir.name in self.source_days:
                 self._process_date_dir(subject, date_dir, 'source')
-
+        
         for date_dir in sorted(subject_path.iterdir()):
             if not date_dir.is_dir():
                 continue
@@ -203,7 +205,7 @@ class EMGTemporalDataset(Dataset):
     
     def _process_npz_files(self, subject, date, round_name, label_dir, domain_type):
         label_id = int(re.search(r'label(\d+)', label_dir.name).group(1)) - 1
-
+        
         npz_files = []
         for npz_file in sorted(label_dir.glob('*.npz')):
             filename = npz_file.name
@@ -211,13 +213,13 @@ class EMGTemporalDataset(Dataset):
             npz_files.append((sequence_idx, str(npz_file)))
         
         npz_files.sort(key=lambda x: x[0])
-
+        
         expected_indices = list(range(len(npz_files)))
         actual_indices = [f[0] for f in npz_files]
         if actual_indices != expected_indices:
             print(f"Warning: Non-consecutive sequence indices in {label_dir}")
             return
-
+        
         candidate_samples = []
         for start_idx in range(0, len(npz_files) - self.sequence_length + 1):
             seq_files = [f[1] for f in npz_files[start_idx:start_idx + self.sequence_length]]
@@ -251,28 +253,36 @@ class EMGTemporalDataset(Dataset):
     
     def __len__(self):
         return len(self.samples)
+
+    def _load_npz_emg_window(self, file_path: str) -> np.ndarray:
+        p = Path(file_path)
+        try:
+            raw = p.read_bytes()
+        except OSError as e:
+            raise OSError(f"Failed to read npz file: {p}") from e
+        with np.load(io.BytesIO(raw), allow_pickle=False) as data:
+            if "emg_signal" in data.files:
+                emg_signal = np.asarray(data["emg_signal"], dtype=np.float32)
+            else:
+                first_key = data.files[0]
+                emg_signal = np.asarray(data[first_key], dtype=np.float32)
+
+        if emg_signal.shape != (8, self.window_size):
+            if emg_signal.shape[1] > self.window_size:
+                emg_signal = emg_signal[:, : self.window_size].copy()
+            else:
+                padded = np.zeros((8, self.window_size), dtype=np.float32)
+                padded[:, : emg_signal.shape[1]] = emg_signal
+                emg_signal = padded
+        return emg_signal
     
     def __getitem__(self, idx):
         sample = self.samples[idx]
-
+        
         windows = []
         for file_path in sample['seq_files']:
-            with np.load(file_path) as data:
-                if 'emg_signal' in data.files:
-                    emg_signal = data['emg_signal']
-                else:
-                    first_key = data.files[0]
-                    emg_signal = data[first_key]
-                
-                if emg_signal.shape != (8, self.window_size):
-                    if emg_signal.shape[1] > self.window_size:
-                        emg_signal = emg_signal[:, :self.window_size]
-                    else:
-                        padded = np.zeros((8, self.window_size))
-                        padded[:, :emg_signal.shape[1]] = emg_signal
-                        emg_signal = padded
-                
-                windows.append(emg_signal)
+            emg_signal = self._load_npz_emg_window(file_path)
+            windows.append(emg_signal)
         
         sequence = torch.tensor(np.stack(windows), dtype=torch.float32)
         if self.normalize_inputs:
@@ -303,22 +313,23 @@ class EMGTemporalDataset(Dataset):
         return (sequence - mean) / std
 
 class BalancedDomainSampler(Sampler):
+
     def __init__(self, dataset, batch_size, seed=42):
         self.dataset = dataset
         self.batch_size = batch_size
         self.seed = seed
-
+        
         self.source_ratio = dataset.source_ratio
-
+        
         self.source_indices = []
         self.target_indices = []
-
+        
         for i, sample in enumerate(dataset.samples):
             if sample['domain_type'] == 'source':
                 self.source_indices.append(i)
             else:
                 self.target_indices.append(i)
-
+        
         self.rng = random.Random(seed)
     
     def __iter__(self):
@@ -326,20 +337,20 @@ class BalancedDomainSampler(Sampler):
         target_indices = self.target_indices.copy()
         self.rng.shuffle(source_indices)
         self.rng.shuffle(target_indices)
-
+        
         source_per_batch = int(self.batch_size * self.source_ratio)
         target_per_batch = self.batch_size - source_per_batch
-
+        
         source_per_batch = min(source_per_batch, len(source_indices))
         target_per_batch = min(target_per_batch, len(target_indices))
-
+        
         source_batches = [source_indices[i:i+source_per_batch] 
                          for i in range(0, len(source_indices), source_per_batch)]
         target_batches = [target_indices[i:i+target_per_batch] 
                          for i in range(0, len(target_indices), target_per_batch)]
-
+        
         min_batches = min(len(source_batches), len(target_batches))
-
+        
         for i in range(min_batches):
             batch = source_batches[i] + target_batches[i]
             self.rng.shuffle(batch)
@@ -356,7 +367,7 @@ class BalancedDomainLabelSampler(Sampler):
         self.batch_size = batch_size
         self.seed = seed
         self.rng = random.Random(seed)
-
+        
         self.groups = {}
         for idx, sample in enumerate(dataset.samples):
             domain_key = sample.get('domain_key', f"{sample['domain_type']}:{sample.get('date', '')}")
@@ -367,10 +378,10 @@ class BalancedDomainLabelSampler(Sampler):
         self.labels = sorted({g[1] for g in self.groups})
         self.num_domains = len(self.domain_keys)
         self.num_labels = len(self.labels)
-
+        
         self.base_per_group = max(1, self.batch_size // (self.num_domains * self.num_labels))
         self.remainder = self.batch_size - self.base_per_group * self.num_domains * self.num_labels
-
+        
         self.num_batches = max(1, math.ceil(len(dataset) / self.batch_size))
     
     def _reshuffle_group(self, items: list) -> deque:
@@ -511,26 +522,26 @@ def create_manual_dataloader(
     return dataloader
 
 if __name__ == "__main__":
-    ROOT_DIR = "YOURPATH"
+    ROOT_DIR = r"PATH_TO_YOUR_DATASET"
     BATCH_SIZE = 32
-
-    print("=== Intra mode example ===")
+    
     dataloader_intra = create_manual_dataloader(
         root_dir=ROOT_DIR,
         source_subjects=['SUBJECT1'],
         target_subjects=['SUBJECT1'],
-        source_days=['DAY1'],
-        target_days=['DAY2', 'DAY3', 'DAY4', 'DAY5'],
+        source_days=['DATE1'],
+        target_days=['DATE1', 'DATE2', 'DATE3', 'DATE4'],
         batch_size=BATCH_SIZE,
         sequence_length=3,
         output_position=1,
         seed=42
     )
-
+    
     print("Intra mode DataLoader created successfully")
     for i, batch in enumerate(dataloader_intra):
         print(f"Intra Batch {i}: All sequences shape: {batch['all_sequences'].shape}")
         print(f"  All domains: {batch['all_domains']}")
         if i == 0: break
-
-    print("\nAll DataLoader tests completed!")
+    
+    
+    print("\nAll modes DataLoader test completed!")

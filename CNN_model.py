@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 
 class SimpleCNNNet(nn.Module):
+    """Lightweight 1D CNN baseline that was previously named I2CNet."""
 
     def __init__(self, in_planes: int, num_classes: int):
         super().__init__()
@@ -18,6 +19,7 @@ class SimpleCNNNet(nn.Module):
         self.fc = nn.Linear(128, num_classes)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, C, L) — expects C=8, L=100
         x = self.pool1(F.relu(self.bn1(self.conv1(x))))
         x = self.pool3(F.relu(self.bn3(self.conv3(x))))
         x = x.view(x.size(0), -1)
@@ -26,6 +28,7 @@ class SimpleCNNNet(nn.Module):
 
 
 class ResidualTCNBlock(nn.Module):
+    """Residual block with dilated convolutions for temporal receptive field growth."""
 
     def __init__(self, channels: int, dilation: int):
         super().__init__()
@@ -48,6 +51,7 @@ class ResidualTCNBlock(nn.Module):
 
 
 class DilatedTCNNet(nn.Module):
+    """Main dilated TCN-style model with residual dilated conv blocks."""
 
     def __init__(self, in_planes: int, num_classes: int):
         super().__init__()
@@ -67,14 +71,16 @@ class DilatedTCNNet(nn.Module):
         self.fc = nn.Linear(64, num_classes)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, C, L) — expects C=8, L=100
         x = self.stem(x)
         x = self.blocks(x)
-        x = self.global_pool(x).squeeze(-1)
+        x = self.global_pool(x).squeeze(-1)  # (B, 64)
         logits = self.fc(x)
         return logits
 
 
-class FEmodel_A(nn.Module):
+class I2CNet(nn.Module):
+    """Wrapper that selects between the dilated TCN backbone and the simple CNN."""
 
     def __init__(self, in_planes: int, num_classes: int, model_type: str = "dilated"):
         super().__init__()
@@ -94,8 +100,8 @@ class FEmodel_A(nn.Module):
 if __name__ == "__main__":
     dummy = torch.randn(4, 8, 100)
 
-    simple_model = FEmodel_A(in_planes=8, num_classes=8, model_type="simple")
-    dilated_model = FEmodel_A(in_planes=8, num_classes=8, model_type="dilated")
+    simple_model = I2CNet(in_planes=8, num_classes=6, model_type="simple")
+    dilated_model = I2CNet(in_planes=8, num_classes=6, model_type="dilated")
 
     simple_out = simple_model(dummy)
     dilated_out = dilated_model(dummy)

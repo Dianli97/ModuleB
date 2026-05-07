@@ -18,9 +18,9 @@ PROJECT_ROOT = CURRENT_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
-from dataloader import create_manual_dataloader 
-from CNN_model import FEmodel_A 
-from netb1 import FeatureExtractorF, ClassifierC 
+from dataloader import create_manual_dataloader
+from CNN_model import I2CNet
+from netb1 import FeatureExtractorF, ClassifierC
 
 
 def set_seed(seed: int = 42) -> None:
@@ -34,11 +34,11 @@ def set_seed(seed: int = 42) -> None:
 
 @dataclass
 class TrainingConfigB2:
-    root_dir: str = "YOURPATH"
-    source_subjects: List[str] = field(default_factory=lambda: ["SUBJECT1"])
-    target_subjects: List[str] = field(default_factory=lambda: ["SUBJECT1"])
-    source_days: Optional[List[str]] = field(default_factory=lambda: ["DAY1"])
-    target_days: Optional[List[str]] = field(default_factory=lambda: ["DAY2", "DAY3", "DAY4"])
+    root_dir: str = r"C:\temp\re_dataset"
+    source_subjects: List[str] = field(default_factory=lambda: ["LD"])
+    target_subjects: List[str] = field(default_factory=lambda: ["LD"])
+    source_days: Optional[List[str]] = field(default_factory=lambda: ["20251027"])
+    target_days: Optional[List[str]] = field(default_factory=lambda: ["20251028", "20251029", "20251030"])
     subject_date_mapping: Optional[Dict[str, Dict[str, List[str]]]] = None
     target_sampling_fraction: float = 1.0
     target_date_sampling_fraction: Optional[Dict[str, float]] = None
@@ -48,9 +48,9 @@ class TrainingConfigB2:
     in_channels: int = 8
     window_size: int = 100
     latent_dim: int = 128
-    num_classes: int = 8
+    num_classes: int = 6
     use_sequence: bool = True
-    model_type: str = "simple"
+    model_type: str = "dilated"
     normalize_inputs: bool = False
 
     batch_size: int = 64
@@ -61,34 +61,35 @@ class TrainingConfigB2:
     num_epochs: int = 10
     lr_g: float = 1e-3
     lr_d: float = 1e-4
-    lr_f: float = 5e-5
+    lr_f: float = 5e-4
     weight_decay: float = 1e-5
     grad_clip: float = 5.0
     unfreeze_f_epoch: Optional[int] = None
-    lambda_a_ce: float = 0.0
+    lambda_a_ce: float = 2.0
 
     lambda_rec: float = 1.0
     lambda_mmd: float = 0.5
-    lambda_adv: float = 1.0
-    lambda_identity: float = 1e-2
-    identity_warmup_epochs: int = 2
-    lambda_proto: float = 0.7
-    lambda_latent_adv: float = 0.7
-    prototype_momentum: float = 0.9
+    lambda_adv: float = 0.0
+    lambda_identity: float = 0.1
+    identity_warmup_epochs: int = 3
+    identity_loss_type: str = "mse"
+    lambda_proto: float = 0.0
+    lambda_latent_adv: float = 0.0
+    prototype_momentum: float = 0.96
     proto_temperature: float = 0.1
-    proto_loss_type: str = "kl"
+    proto_loss_type: str = "l2"
     use_cdan_latent: bool = True
 
     mmd_bandwidths: List[float] = field(default_factory=lambda: [2.0, 5.0, 10.0, 20.0])
 
-    save_dir: str = str(PROJECT_ROOT / "checkpoints" / "checkpoints_B2")
+    save_dir: str = field(default_factory=lambda: str(CURRENT_DIR / "checkpoints_B2H"))
     save_every: int = 5
     log_every: int = 20
 
-    fc_checkpoint_path: Optional[str] = str(PROJECT_ROOT / "checkpoints" / "checkpoints_B1_v4" / "checkpoint_best.pth")
-    f_checkpoint_path: Optional[str] = str(PROJECT_ROOT / "checkpoints" / "checkpoints_B1_v4" / "netb1_f_best.pth")
+    fc_checkpoint_path: Optional[str] = None
+    f_checkpoint_path: Optional[str] = None
     resume_path: Optional[str] = None
-    model_a_ckpt: Optional[str] = str(PROJECT_ROOT / "checkpoints" / "checkpoints_A_SUBJECT1" / "modelA_best.pth")
+    model_a_ckpt: Optional[str] = None
 
     projector_hidden_dims: List[int] = field(default_factory=lambda: [512, 1024, 2048])
     projector_use_tanh: bool = False
@@ -111,7 +112,6 @@ class TrainingConfigB2:
 
 
 class ProjectorG(nn.Module):
-
     def __init__(
         self,
         latent_dim: int,
@@ -176,11 +176,11 @@ class ProjectorG(nn.Module):
         class_probs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if x is None:
-            raise ValueError("CNN Projector requires original x to complete residual")
+            raise ValueError("Projector requires original x for residual reconstruction")
 
         B, S, C, L = x.shape
         if (S, C, L) != self.x_shape:
-            raise ValueError(f"x shape expected (B,{self.x_shape}), got {x.shape}")
+            raise ValueError(f"Expected x shape (B,{self.x_shape}), got {x.shape}")
 
         if self.use_class_conditioning:
             if class_probs is None:
@@ -250,6 +250,7 @@ class RawDomainDiscriminator(nn.Module):
         self.fc = nn.Linear(base_channels * 4, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, seq_len, C, T) -> (B, seq_len*C, T)
         bsz, seq_len, channels, timesteps = x.shape
         x = x.view(bsz, seq_len * channels, timesteps)
         feat = self.feature(x).view(bsz, -1)
@@ -385,22 +386,22 @@ class B2Trainer:
             param.requires_grad_(False)
 
     def _init_model_a(self) -> None:
-        self.model_a: Optional[FEmodel_A] = None
+        self.model_a: Optional[I2CNet] = None
         self.ce_criterion: Optional[nn.Module] = None
         if self.config.lambda_a_ce <= 0:
             return
         if not self.config.model_a_ckpt:
-            raise ValueError("lambda_a_ce > 0 but model_a_ckpt not provided")
+            raise ValueError("lambda_a_ce > 0 but model_a_ckpt is not provided")
         self.model_a = self._load_model_a(self.config.model_a_ckpt)
         self.ce_criterion = nn.CrossEntropyLoss()
         self.model_a.eval()
         for param in self.model_a.parameters():
             param.requires_grad_(False)
 
-    def _load_model_a(self, ckpt_path: str) -> FEmodel_A:
+    def _load_model_a(self, ckpt_path: str) -> I2CNet:
         if not os.path.exists(ckpt_path):
             raise FileNotFoundError(f"Model A weights not found: {ckpt_path}")
-        model = FEmodel_A(
+        model = I2CNet(
             in_planes=self.config.in_channels,
             num_classes=self.config.num_classes,
             model_type=self.config.model_type,
@@ -441,7 +442,7 @@ class B2Trainer:
         if not loaded_f:
             raise FileNotFoundError("Failed to load frozen feature extractor F")
         if not loaded_c:
-            print("[B2][Warning] Failed to load classifier C weights, using randomly initialized classifier for conditioning.")
+            print("[B2][Warning] Failed to load classifier head C weights, will use random initialized classifier to generate conditions.")
 
     def _init_optimizer(self) -> None:
         cfg = self.config
@@ -471,7 +472,7 @@ class B2Trainer:
             target_date_sampling_fraction=cfg.target_date_sampling_fraction,
             normalize_inputs=cfg.normalize_inputs,
         )
-        print(f"[B2] DataLoader initialized, {len(self.dataloader)} batches")
+        print(f"[B2] DataLoader initialized, total {len(self.dataloader)} batches")
 
     def _init_prototypes(self) -> None:
         cfg = self.config
@@ -495,7 +496,7 @@ class B2Trainer:
         if self.optimizer_F is not None:
             return
         self._enable_f_training()
-        print(f"[B2] Unfreezing F from epoch {epoch}, fine-tuning with lr={cfg.lr_f}")
+        print(f"[B2] Unfreezing F from epoch {epoch} with lr={cfg.lr_f} fine-tuning.")
 
     def _resume_from_checkpoint(self, path: str) -> None:
         if not os.path.exists(path):
@@ -511,7 +512,7 @@ class B2Trainer:
             try:
                 self.Dz.load_state_dict(latent_discriminator_state)
             except RuntimeError:
-                print("[B2][Warning] Dz state does not match current structure, reinitialized.")
+                print("[B2][Warning] Dz state does not match current structure, re-initialized.")
         feature_extractor_state = checkpoint.get("feature_extractor")
         if feature_extractor_state is not None:
             self.F.load_state_dict(feature_extractor_state)
@@ -572,7 +573,7 @@ class B2Trainer:
     @staticmethod
     def _cdan_features(z: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
         if z is None or logits is None:
-            raise ValueError("CDAN features require both z and logits")
+            raise ValueError("CDAN features requires both z and logits")
         probs = torch.softmax(logits, dim=-1)
         outer = torch.bmm(probs.unsqueeze(2), z.unsqueeze(1))
         return outer.view(z.size(0), -1)
@@ -621,6 +622,26 @@ class B2Trainer:
         log_probs = torch.log_softmax(proj_logits, dim=-1)
         loss = -(target_probs * log_probs).sum(dim=1).mean()
         return loss
+
+    def _compute_identity_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        mode = self.config.identity_loss_type
+        if mode == "mse":
+            return torch.mean((pred - target) ** 2)
+
+        flat_pred = pred.reshape(pred.size(0), -1)    # (B, S*C*W)
+        flat_target = target.reshape(target.size(0), -1)
+
+        if mode == "cosine":
+            return 1.0 - torch.nn.functional.cosine_similarity(flat_pred, flat_target, dim=1).mean()
+
+        if mode == "pearson":
+            pred_centered = flat_pred - flat_pred.mean(dim=1, keepdim=True)
+            target_centered = flat_target - flat_target.mean(dim=1, keepdim=True)
+            pred_norm = pred_centered / pred_centered.norm(dim=1, keepdim=True).clamp(min=1e-8)
+            target_norm = target_centered / target_centered.norm(dim=1, keepdim=True).clamp(min=1e-8)
+            return 1.0 - (pred_norm * target_norm).sum(dim=1).mean()
+
+        raise ValueError(f"Unknown identity_loss_type: {mode}, options: mse / cosine / pearson")
 
     def _get_identity_weight(self, epoch: int) -> float:
         if self.config.lambda_identity <= 0:
@@ -801,7 +822,7 @@ class B2Trainer:
             latent_logits_for_g = self.Dz(latent_feat_for_g)
             latent_adv_loss = self.bce(latent_logits_for_g, torch.ones_like(latent_logits_for_g))
             proto_loss = self._compute_proto_loss(z_hat_t, logits_proj)
-
+            
             identity_weight = self._get_identity_weight(epoch)
             need_src_proj = identity_weight > 0 or (self.model_a is not None and self.config.lambda_a_ce > 0)
             x_proj_src = None
@@ -810,7 +831,7 @@ class B2Trainer:
             if need_src_proj:
                 x_proj_src, _ = self.G(f_src, x=src_x, class_logits=logits_src)
                 if identity_weight > 0 and src_x is not None:
-                    identity_loss = torch.mean((x_proj_src - src_x) ** 2)
+                    identity_loss = self._compute_identity_loss(x_proj_src, src_x)
 
             ce_loss = torch.tensor(0.0, device=self.device)
             if (
@@ -888,7 +909,7 @@ class B2Trainer:
                 )
 
         if steps == 0:
-            raise RuntimeError("DataLoader did not return any batches containing source/target samples.")
+            raise RuntimeError("DataLoader did not return any batch containing source/target samples.")
 
         metrics = {
             "loss_total_G": accumulators["loss_total_G"] / steps,
@@ -929,7 +950,7 @@ class B2Trainer:
         history_path = Path(self.config.save_dir) / "b2_training_history.json"
         with open(history_path, "w", encoding="utf-8") as f:
             json.dump(self.history, f, indent=2, ensure_ascii=False)
-        print(f"[B2] Training completed, history saved to {history_path}")
+        print(f"[B2] Training completed, history recorded to {history_path}")
         print(f"[B2] Best model: {self.best_model_path}")
         return self.history
 

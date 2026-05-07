@@ -1,35 +1,28 @@
-# Classifier-Preserving Pre-Alignment for Cross-Day sEMG Gesture Recognition
+# Classifier-preserving pre-alignment (Module B)
 
-This repository provides the implementation code for a classifier-preserving pre-alignment framework designed to improve cross-day robustness in surface electromyography (sEMG) gesture recognition without requiring classifier retraining or labeled target data.
+Training code for the plug-in module **B** used with a **frozen** classifier **A**. Classifier **A** is not trained here; supply a compatible checkpoint when training stage **B2H**.
 
-## Overview
+## Data
 
-![Pipeline Overview](train-all.png)
+Windows are loaded as sequences by `EMGTemporalDataset` / `create_manual_dataloader` in `dataloader.py`: `sequence_length=3`, `output_position=1`, each frame shape `(C, L)` with `C=8`, `L=100`.
 
-The proposed framework addresses the challenge of inter-day domain shifts in sEMG gesture recognition by inserting a lightweight, trainable alignment module (Module $B$) before a frozen legacy classifier $A$. The pipeline consists of four stages:
+## Order
 
-1. **Step 1**: Train the baseline classifier $A$ on labeled source-day data using cross-entropy loss, then freeze all parameters.
-2. **Step 2**: Train Module $B_1$ (feature extractor $F$, auxiliary classifier $C$, and domain discriminator $D$) via CDAN-style adversarial alignment using labeled source data and unlabeled adaptation-day data. Classifier $A$ is not used in this step.
-3. **Step 3**: Train Module $B_2$ (residual projector $P$) to perform hybrid alignment with frozen $A$, $F$, $C$, and $D$, combining identity preservation, classification guidance, and distribution matching losses.
-4. **Step 4**: Zero-shot inference on holdout days—the plug-in Module $B$ (composed of $F$ and $P$) improves the frozen classifier $A$ on unseen temporal domains without any calibration data.
+1. **B1** — `B_train_v4.py`: train **F**, **C**, and domain discriminator **D** (CDAN-style alternating updates) on labeled source days and unlabeled adaptation days. Outputs `netb1_f_best.pth` and `checkpoint_best.pth` under `save_dir`.
+2. **B2H** — `B2_train.py`: train residual projector **P** with **A**, **F**, and **C** frozen. Set `f_checkpoint_path`, `fc_checkpoint_path`, and `model_a_ckpt` on `TrainingConfigB2`. Outputs `netb2_g_best.pth` under `save_dir`.
 
-This approach enables non-invasive adaptation of legacy or pre-deployed classifiers without invalidating prior validation, while eliminating the need for recurring labeling burden.
+Inference: for each window, compute `z=F(x)`, `p̂=C(z)`, `x_aligned = x + P(x,z,p̂)`, then `y = A(x_aligned)`.
 
-## Code Files
+## Hyperparameters (aligned with `subject_wise_full_eval_6_temporal.py`)
 
-- **`CNN_model.py`**: Implements the baseline classifier $A$ (I2CNet) with both simple CNN and dilated TCN architectures.
-- **`B_train_v4.py`**: Implements Stage B1 training, which learns the feature extractor $F$ and auxiliary classifier $C$ via CDAN-style adversarial alignment.
-- **`B2_train.py`**: Implements Stage B2 training, which learns the residual projector $P$ for hybrid alignment with frozen components.
-- **`dataloader.py`**: Provides data loading utilities for EMG temporal datasets, supporting manual domain specification for source/target splits.
+**B1** (`TrainingConfigV4`): `batch_size=64`, `epochs=10`, `lr_f=lr_c=lr_d=1e-3`, `weight_decay=1e-4`, `lambda_domain=2.0`, `n_critic=3`, `grl_max_lambda=1.3`, `grl_alpha=10.0`, `warmup_epochs=5`, `d_pretrain_epochs=5`, `dropout=0.3`, `d_hidden_dim=640`, `seq_len=3`, `use_sequence=True`, `num_classes` matches labels (e.g. 6), `in_channels=8`.
 
-## Data Format
+**B2H** (`TrainingConfigB2`): `batch_size=64`, `num_epochs=10`, `lr_g=1e-3`, `lr_d=1e-4`, `lr_f=5e-4`, `weight_decay=1e-5`, `grad_clip=5.0`, `lambda_rec=1.0`, `lambda_mmd=0.5`, `lambda_adv=0.0`, `lambda_a_ce=2.0`, `lambda_identity=0.1`, `identity_loss_type="mse"`, `identity_warmup_epochs=3`, `lambda_proto=0`, `lambda_latent_adv=0.0`, `use_cdan_latent=True`, `projector_dropout=0.1`, `projector_input_noise_std=0.02`, `latent_discriminator_hidden_dim=512`, `sequence_length=3`, `output_position=1`, `model_type="dilated"`, `num_classes` consistent with **A**/**B1**.
 
-See `data_format.md` for details on the expected data directory structure and file format.
+## Files in this folder
 
-## Requirements
+- `B_train_v4.py` — B1 trainer (`AlternatingTrainer`).
+- `B2_train.py` — B2H projector trainer (`B2Trainer`, `TrainingConfigB2`).
+- `dataloader.py` — temporal EMG loading and domain splits.
+- `CNN_model.py` — **A** architecture (`I2CNet`; `model_type` `simple` or `dilated`).
 
-See `requirements.txt` for required Python packages.
-
-## Contact
-
-For questions or further information, please contact: lidiancn.97@gmail.com

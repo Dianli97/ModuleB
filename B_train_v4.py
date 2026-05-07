@@ -1,3 +1,16 @@
+# B_train_v4.py
+"""
+正确的域对抗训练实现
+
+关键修复：
+- 使用交替训练策略，而不是同时更新
+- 步骤1：训练D（正常训练，让D学会区分域）
+- 步骤2：训练F（通过GRL，让F学会欺骗D）
+
+之前的问题：
+- D接收GRL处理后的特征 → D无法正常学习 → D变差而不是F变好
+- 训练时D准确率~50%只是因为D被GRL"保护"了，F并没有真正学到域无关特征
+"""
 
 import os
 import sys
@@ -25,8 +38,8 @@ from snapshot_system.image_embed import save_image_with_metadata
 from snapshot_system.metadata_manager import generate_metadata, save_metadata_json
 from snapshot_system.snapshot_manager import create_snapshot
 
-
 class LatentDomainDiscriminator(nn.Module):
+
     def __init__(self, input_dim=1024, hidden_dim=512, dropout=0.3, output_dim=1):
         super().__init__()
         self.net = nn.Sequential(
@@ -34,21 +47,26 @@ class LatentDomainDiscriminator(nn.Module):
             nn.BatchNorm1d(hidden_dim),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Dropout(dropout),
+            
             nn.Linear(hidden_dim, hidden_dim),
             nn.BatchNorm1d(hidden_dim),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Dropout(dropout),
+            
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.BatchNorm1d(hidden_dim // 2),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Dropout(dropout),
+            
             nn.Linear(hidden_dim // 2, hidden_dim // 4),
             nn.BatchNorm1d(hidden_dim // 4),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Dropout(dropout * 0.5),
+            
             nn.Linear(hidden_dim // 4, hidden_dim // 8),
             nn.BatchNorm1d(hidden_dim // 8),
             nn.LeakyReLU(0.2, inplace=True),
+            
             nn.Linear(hidden_dim // 8, output_dim)
         )
         self._init_weights()
@@ -77,53 +95,53 @@ def build_conditional_features(
             raise ValueError("Either logits or probs must be provided.")
         probs = F.softmax(logits, dim=1)
     batch_size = features.size(0)
-    feat = features.unsqueeze(2)
-    prob = probs.unsqueeze(1)
-    outer = torch.bmm(feat, prob)
+    feat = features.unsqueeze(2)  # [B, f, 1]
+    prob = probs.unsqueeze(1)     # [B, 1, C]
+    outer = torch.bmm(feat, prob)  # [B, f, C]
     return outer.view(batch_size, -1)
 
 
 class TrainingConfigV4:
     def __init__(self):
-        self.root_dir = "YOURPATH"
+        self.root_dir = r"PATH_TO_YOUR_DATASET"
         self.source_subjects = ['SUBJECT1']
         self.target_subjects = ['SUBJECT1']
-        self.source_days = ['DAY1']
-        self.target_days = ['DAY2', 'DAY3', 'DAY4']
+        self.source_days = ['DATE1']
+        self.target_days = ['DATE2', 'DATE3', 'DATE4']
         self.target_sampling_fraction = 1.0
         self.target_date_sampling_fraction = {
-            'DAY2': 1 / 3,
-            'DAY3': 1 / 3,
-            'DAY4': 1 / 3
+            'DATE2': 1 / 3,
+            'DATE3': 1 / 3,
+            'DATE4': 1 / 3
         }
-
+        
         self.in_channels = 8
         self.latent_dim = 128
-        self.num_classes = 8
+        self.num_classes = 6
         self.seq_len = 3
         self.use_sequence = True
         self.dropout = 0.3
-        self.d_hidden_dim = 512
+        self.d_hidden_dim = 640
         self.normalize_inputs = False
-
+        
         self.batch_size = 64
         self.epochs = 10
-
+        
         self.lr_f = 1e-3
         self.lr_c = 1e-3
         self.lr_d = 1e-3
         self.weight_decay = 1e-4
-
-        self.lambda_domain = 3.0
+        
+        self.lambda_domain = 2.0
         self.n_critic = 3
-
-        self.grl_max_lambda = 1.7
+        
+        self.grl_max_lambda = 1.3
         self.grl_alpha = 10.0
-
+        
         self.warmup_epochs = 5
         self.d_pretrain_epochs = 5
-
-        self.save_dir = str(PROJECT_ROOT / "checkpoints" / "checkpoints_B1_v4")
+        
+        self.save_dir = str(CURRENT_DIR / "checkpoints_B1")
         self.save_every = 10
         self.log_every = 10
         
@@ -149,21 +167,19 @@ def get_grl_lambda(epoch, total_epochs, high=1.0, alpha=10.0):
     progress = epoch / total_epochs
     return high * (2.0 / (1.0 + np.exp(-alpha * progress)) - 1.0)
 
-
 class AlternatingTrainer:
-
     def __init__(self, config: TrainingConfigV4):
         self.config = config
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
+        
         os.makedirs(config.save_dir, exist_ok=True)
         config.save(os.path.join(config.save_dir, 'config.json'))
-
+        
         self._init_domain_mapping()
         self._init_models()
         self._init_optimizers()
         self._init_dataloader()
-
+        
         self.criterion_cls = nn.CrossEntropyLoss()
         self.criterion_domain = nn.CrossEntropyLoss()
         
@@ -183,7 +199,7 @@ class AlternatingTrainer:
     def _init_domain_mapping(self):
         config = self.config
         domain_keys = set()
-
+        
         subject_date_mapping = getattr(config, 'subject_date_mapping', None)
         if subject_date_mapping:
             for mapping in subject_date_mapping.values():
@@ -196,7 +212,7 @@ class AlternatingTrainer:
                 domain_keys.add(f"source:{d}")
             for d in getattr(config, 'target_days', []) or []:
                 domain_keys.add(f"target:{d}")
-
+        
         if not domain_keys:
             domain_keys.update(["source", "target"])
         
@@ -241,13 +257,13 @@ class AlternatingTrainer:
     
     def _init_optimizers(self):
         config = self.config
-
+        
         self.opt_fc = optim.Adam(
             list(self.F.parameters()) + list(self.C.parameters()),
             lr=config.lr_f,
             weight_decay=config.weight_decay
         )
-
+        
         self.opt_d = optim.Adam(
             self.D.parameters(),
             lr=config.lr_d,
@@ -284,15 +300,15 @@ class AlternatingTrainer:
         labels = []
         src_meta = batch.get('source_metadata', []) or []
         tgt_meta = batch.get('target_metadata', []) or []
-
+        
         for meta in src_meta:
             key = f"source:{meta.get('date')}"
             labels.append(self.domain2id.get(key, self.domain2id.get('source', 0)))
-
+        
         for meta in tgt_meta:
             key = f"target:{meta.get('date')}"
             labels.append(self.domain2id.get(key, self.domain2id.get('target', 0)))
-
+        
         if len(labels) != batch_s + batch_t:
             raise ValueError(f"Domain label size mismatch: labels={len(labels)}, expected={batch_s + batch_t}")
         
@@ -308,7 +324,7 @@ class AlternatingTrainer:
         self.D.train()
         
         config = self.config
-
+        
         if pretrain_d_only:
             grl_lambda = 0.0
             train_f_domain = False
@@ -342,9 +358,9 @@ class AlternatingTrainer:
             tgt_x = batch['target_sequences'].to(self.device)
             
             batch_s, batch_t = src_x.size(0), tgt_x.size(0)
-
+            
             all_domain = self._build_domain_labels(batch_s, batch_t, batch)
-
+            
             with torch.no_grad():
                 src_feat = self.F(src_x)
                 tgt_feat = self.F(tgt_x)
@@ -357,12 +373,13 @@ class AlternatingTrainer:
             
             for _ in range(config.n_critic):
                 self.opt_d.zero_grad()
+                
                 d_out = self.D(all_feat)
                 d_loss = self.criterion_domain(d_out, all_domain)
                 
                 d_loss.backward()
                 self.opt_d.step()
-
+            
             with torch.no_grad():
                 d_out_eval = self.D(all_feat)
                 d_pred = torch.argmax(d_out_eval, dim=1)
@@ -379,18 +396,19 @@ class AlternatingTrainer:
                 stats['d_tgt_total'] += batch_t
             
             stats['d_loss'] += d_loss.item()
-
+            
             if not pretrain_d_only:
                 self.opt_fc.zero_grad()
+                
                 src_feat = self.F(src_x)
                 tgt_feat = self.F(tgt_x)
                 src_logits = self.C(src_feat)
                 tgt_logits = self.C(tgt_feat)
                 src_label_probs = torch.zeros(batch_s, self.config.num_classes, device=self.device)
                 src_label_probs.scatter_(1, src_y.unsqueeze(1), 1.0)
-
+                
                 cls_loss = self.criterion_cls(src_logits, src_y)
-
+                
                 if train_f_domain and grl_lambda > 0:
                     src_cond = build_conditional_features(src_feat, probs=src_label_probs)
                     tgt_cond = build_conditional_features(tgt_feat, logits=tgt_logits)
@@ -407,16 +425,16 @@ class AlternatingTrainer:
                 torch.nn.utils.clip_grad_norm_(self.F.parameters(), 1.0)
                 torch.nn.utils.clip_grad_norm_(self.C.parameters(), 1.0)
                 self.opt_fc.step()
-
+                
                 stats['cls'] += cls_loss.item()
                 stats['f_domain_loss'] += f_domain_loss.item() if isinstance(f_domain_loss, torch.Tensor) else f_domain_loss
                 
                 _, pred = src_logits.max(1)
                 stats['src_correct'] += pred.eq(src_y).sum().item()
                 stats['src_total'] += batch_s
-
+            
             num_batches += 1
-
+            
             if (batch_idx + 1) % config.log_every == 0:
                 d_acc = 100.0 * stats['d_correct'] / stats['d_total'] if stats['d_total'] > 0 else 0
                 if pretrain_d_only:
@@ -432,7 +450,7 @@ class AlternatingTrainer:
         
         if num_batches == 0:
             return None
-
+        
         if stats['src_total'] > 0:
             source_acc = 100.0 * stats['src_correct'] / stats['src_total']
             cls_loss_avg = stats['cls'] / num_batches
@@ -476,13 +494,15 @@ class AlternatingTrainer:
                 'seq_len': config.seq_len,
                 'use_sequence': config.use_sequence
             }, os.path.join(config.save_dir, 'netb1_f_best.pth'))
-            print(f"  Best model saved!")
+            print(f"  ✅ Best model saved!")
     
     def _latest_history_value(self, key):
+        """Safely return the latest recorded value for a metric key."""
         values = self.history.get(key)
         return values[-1] if values else None
 
     def _collect_training_metrics(self):
+        """Normalize the latest training metrics into a common schema."""
         return {
             'metrics_context': 'training',
             'total_epochs': len(self.history['epoch']),
@@ -498,6 +518,7 @@ class AlternatingTrainer:
         }
 
     def format_test_metrics(self, eval_results):
+        """Convert domain test eval results into the standard metrics schema."""
         return {
             'metrics_context': 'domain_test',
             'domain_acc': eval_results.get('overall_acc'),
@@ -506,6 +527,7 @@ class AlternatingTrainer:
         }
 
     def _build_metrics_image(self, snapshot_version: str, metrics: dict) -> Image.Image:
+        """Render a simple PNG summarising the provided metrics payload."""
         width, height = 1200, 600
         image = Image.new("RGB", (width, height), color=(14, 17, 36))
         draw = ImageDraw.Draw(image)
@@ -559,6 +581,7 @@ class AlternatingTrainer:
         return image
 
     def _ensure_snapshot_context(self):
+        """Ensure a workspace snapshot exists and return its context."""
         if self.snapshot_context:
             return self.snapshot_context
         os.makedirs(self.results_dir, exist_ok=True)
@@ -575,6 +598,12 @@ class AlternatingTrainer:
         return self.snapshot_context
 
     def export_results_artifacts(self, display_metrics=None):
+        """
+        Create metadata JSON + PNG using either training or external metrics.
+
+        Args:
+            display_metrics: Dict in normalized schema to render on the image.
+        """
         snapshot = self._ensure_snapshot_context()
         training_metrics = self._collect_training_metrics()
         active_metrics = (display_metrics or {}).copy()
@@ -607,14 +636,9 @@ class AlternatingTrainer:
     def train(self, auto_finalize=True):
         config = self.config
         
-        print("\n" + "=" * 60)
-        print("Starting Alternating Training (With D Pretraining)")
-        print("=" * 60)
         print(f"Device: {self.device}")
-        print("=" * 60)
-
         start_time = datetime.now()
-
+        
         print("\n" + "=" * 60)
         print(f"Phase 0: D Pretraining ({config.d_pretrain_epochs} epochs)")
         print("=" * 60)
@@ -646,33 +670,33 @@ class AlternatingTrainer:
             
             self.sch_fc.step()
             self.sch_d.step()
-
+            
             self.history['epoch'].append(epoch + 1)
             for k in ['cls_loss', 'domain_loss_d', 'domain_loss_f', 'source_acc',
                       'd_domain_acc', 'd_src_acc', 'd_tgt_acc', 'grl_lambda']:
                 self.history[k].append(metrics[k])
-
+            
             print(f"\n  Epoch {epoch+1} Summary:")
             print(f"    Cls Loss: {metrics['cls_loss']:.4f}")
             print(f"    Source Acc: {metrics['source_acc']:.2f}%")
             print(f"    D Domain Acc: {metrics['d_domain_acc']:.2f}% (Src:{metrics['d_src_acc']:.1f}%, Tgt:{metrics['d_tgt_acc']:.1f}%)")
             print(f"    GRL Lambda: {metrics['grl_lambda']:.4f}")
-
+            
             random_acc = 100.0 / self.num_domains
             d_confusion = abs(metrics['d_domain_acc'] - random_acc)
             is_best = d_confusion < self.best_score and metrics['source_acc'] > 80
             if is_best:
                 self.best_score = d_confusion
-                print(f"    New best D confusion: {d_confusion:.2f} (random={random_acc:.2f}%)")
+                print(f"    🎯 New best D confusion: {d_confusion:.2f} (random={random_acc:.2f}%)")
             
             self.save_checkpoint(epoch, is_best)
-
+        
         print("\n" + "=" * 60)
         print("Training Completed!")
         print(f"Total time: {datetime.now() - start_time}")
         print(f"Best D confusion: {self.best_score:.2f}")
         print("=" * 60)
-
+        
         torch.save({
             'model_state_dict': self.F.state_dict(),
             'model_type': 'FeatureExtractorF',
@@ -695,7 +719,7 @@ def main():
     config = TrainingConfigV4()
     set_seed(config.seed)
     trainer = AlternatingTrainer(config)
-    trainer.train()
+    trainer.train(auto_finalize=False)
 
 
 if __name__ == "__main__":
