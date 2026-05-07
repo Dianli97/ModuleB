@@ -1,17 +1,3 @@
-# B_train_v4.py
-"""
-正确的域对抗训练实现
-
-关键修复：
-- 使用交替训练策略，而不是同时更新
-- 步骤1：训练D（正常训练，让D学会区分域）
-- 步骤2：训练F（通过GRL，让F学会欺骗D）
-
-之前的问题：
-- D接收GRL处理后的特征 → D无法正常学习 → D变差而不是F变好
-- 训练时D准确率~50%只是因为D被GRL"保护"了，F并没有真正学到域无关特征
-"""
-
 import os
 import sys
 from pathlib import Path
@@ -494,7 +480,7 @@ class AlternatingTrainer:
                 'seq_len': config.seq_len,
                 'use_sequence': config.use_sequence
             }, os.path.join(config.save_dir, 'netb1_f_best.pth'))
-            print(f"  ✅ Best model saved!")
+            print(f"Best model saved!")
     
     def _latest_history_value(self, key):
         """Safely return the latest recorded value for a metric key."""
@@ -687,7 +673,7 @@ class AlternatingTrainer:
             is_best = d_confusion < self.best_score and metrics['source_acc'] > 80
             if is_best:
                 self.best_score = d_confusion
-                print(f"    🎯 New best D confusion: {d_confusion:.2f} (random={random_acc:.2f}%)")
+                print(f"New best D confusion: {d_confusion:.2f} (random={random_acc:.2f}%)")
             
             self.save_checkpoint(epoch, is_best)
         
